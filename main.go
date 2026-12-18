@@ -7,8 +7,8 @@ import (
 	"datacollector/events"
 	"datacollector/label"
 	"datacollector/logger"
+	"datacollector/natsbus"
 	"datacollector/plc"
-	"datacollector/trassir"
 	"flag"
 	"fmt"
 	"os"
@@ -43,6 +43,7 @@ type Line struct {
 	lastCounter          int
 	lastBoxQuantity      int
 	lastMaterial         string
+	Nats                 *natsbus.LineMirror
 }
 
 // program структура для реализации service.Handler
@@ -51,6 +52,28 @@ type program struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 	lines  []Line
+	nb     *natsbus.Conn // соединение с NATS живёт всё время работы службы
+}
+
+func initNatsbus(ctx context.Context) *natsbus.Conn {
+	cfg := natsbus.Config{
+		URL:      "nats://127.0.0.1:4222",
+		User:     "EMC_MES",
+		Password: "Welcome2emC",
+		Stream:   "FACTORY",
+	}
+	nb, err := natsbus.Connect(ctx, cfg)
+	if err != nil {
+		logger.Info("NATS mirror отключён (шина не поднята): %v", err)
+		return nil
+	}
+	if err := nb.EnsureStream(); err != nil {
+		logger.Info("NATS stream ensure не удался, mirror работает без стрима: %v", err)
+		// не закрываем nb и не возвращаем nil: Connect живой, публикации пойдут live;
+		// стрим FACTORY догоним при следующем старте (EnsureStream идемпотентен).
+	}
+	logger.Info("NATS mirror FACTORY включён")
+	return nb
 }
 
 // Start запускает программу как службу
@@ -97,6 +120,11 @@ func (p *program) Start(s service.Service) error {
 		return err
 	}
 
+	// Инициализируем NATS. ВАЖНО: соединение должно жить всё время работы службы,
+	// поэтому сохраняем его в p.nb и НЕ закрываем defer-ом в Start().
+	// Закрытие — только в Stop().
+	p.nb = initNatsbus(context.Background())
+
 	interval := time.Duration(config.GlobalConfig.PlcPollingIntervalMs) * time.Millisecond
 
 	// Загружаем линии
@@ -133,6 +161,7 @@ func (p *program) Start(s service.Service) error {
 			Interval:        interval,
 			DisablePLCWrite: config.GlobalConfig.DebugMode,
 			hasDB1013:       nil,
+			Nats:            natsbus.NewLineMirror(p.nb, strings.TrimSpace(dbLine.Name)),
 		})
 
 		logger.Info("Добавлена линия: %s (IP: %s, принтер: %s, камера: %s)",
@@ -161,6 +190,13 @@ func (p *program) Stop(s service.Service) error {
 	logger.Info("Получен сигнал остановки. Завершаем потоки...")
 	p.cancel()
 	p.wg.Wait()
+	if p.nb != nil {
+		if err := p.nb.Close(); err != nil {
+			logger.Error("Ошибка закрытия NATS: %v", err)
+		} else {
+			logger.Info("NATS соединение закрыто")
+		}
+	}
 	database.Close()
 	logger.Info("DataCollector успешно остановлен.")
 	return nil
@@ -303,6 +339,10 @@ func main() {
 	}
 	defer database.Close()
 
+	// NATS: в интерактивном режиме defer корректен — срабатывает при выходе из main(),
+	// после wg.Wait(). Но для единообразия закрываем явно.
+	nb := initNatsbus(context.Background())
+
 	interval := time.Duration(config.GlobalConfig.PlcPollingIntervalMs) * time.Millisecond
 
 	var activeLines []Line
@@ -312,10 +352,16 @@ func main() {
 		lineConfig, err := database.GetLineConfig(lineName)
 		if err != nil {
 			logger.Error("Ошибка загрузки конфигурации линии %s: %v", lineName, err)
+			if nb != nil {
+				_ = nb.Close()
+			}
 			return
 		}
 		if lineConfig == nil {
 			logger.Error("Линия %s не найдена в БД или не активна", lineName)
+			if nb != nil {
+				_ = nb.Close()
+			}
 			return
 		}
 
@@ -341,12 +387,16 @@ func main() {
 				Interval:        interval,
 				DisablePLCWrite: debugMode,
 				hasDB1013:       nil,
+				Nats:            natsbus.NewLineMirror(nb, strings.TrimSpace(lineConfig.Name)),
 			},
 		}
 	} else {
 		dbLines, err := database.GetAllLines()
 		if err != nil {
 			logger.Error("Ошибка загрузки линий из БД: %v", err)
+			if nb != nil {
+				_ = nb.Close()
+			}
 			return
 		}
 		for _, dbLine := range dbLines {
@@ -369,6 +419,7 @@ func main() {
 				Interval:        interval,
 				DisablePLCWrite: debugMode,
 				hasDB1013:       nil,
+				Nats:            natsbus.NewLineMirror(nb, strings.TrimSpace(dbLine.Name)),
 			})
 		}
 	}
@@ -395,6 +446,13 @@ func main() {
 	logger.Info("Получен сигнал остановки. Завершаем потоки...")
 	cancel()
 	wg.Wait()
+	if nb != nil {
+		if err := nb.Close(); err != nil {
+			logger.Error("Ошибка закрытия NATS: %v", err)
+		} else {
+			logger.Info("NATS соединение закрыто")
+		}
+	}
 	logger.Info("DataCollector успешно остановлен.")
 }
 
@@ -411,6 +469,13 @@ func runLinePolling(ctx context.Context, line Line) {
 	isConnected := false
 	failCounter := 0
 
+	// Вспомогательная функция: обновляет БД и шлёт событие в MES
+	setOnline := func(online bool) {
+		database.UpdateLineOnlineStatus(line.Name, online)
+		events.SendLineStatusEvent(line.Name, online)
+		line.Nats.Status(online)
+	}
+
 	ticker := time.NewTicker(line.Interval)
 	defer ticker.Stop()
 
@@ -418,9 +483,12 @@ func runLinePolling(ctx context.Context, line Line) {
 		select {
 		case <-ctx.Done():
 			handler.Close()
-			database.UpdateLineOnlineStatus(line.Name, false)
+			if isConnected {
+				setOnline(false)
+			}
 			logger.Info("[%s] Поток опроса остановлен.", line.Name)
 			return
+
 		case <-ticker.C:
 			isActive, err := database.IsLineActive(line.Name)
 			if err != nil {
@@ -428,22 +496,31 @@ func runLinePolling(ctx context.Context, line Line) {
 				continue
 			}
 			if !isActive {
-				//logger.Debug("[%s] Линия неактивна, пропускаем опрос", line.Name)
+				// Если линию выключили в БД, а она висела в онлайне — закрываем соединение и шлём статус
+				if isConnected {
+					handler.Close()
+					isConnected = false
+					setOnline(false)
+				}
 				continue
 			}
+
 			if !isConnected {
 				if err := handler.Connect(); err != nil {
 					failCounter++
+					if failCounter == 1 {
+						// Шлём статус в БД и MES только при первой неудаче
+						setOnline(false)
+					}
 					if failCounter%10 == 1 {
 						logger.Error("[%s] ПЛК недоступен (попытка %d): %v", line.Name, failCounter, err)
-						database.UpdateLineOnlineStatus(line.Name, false)
 					}
 					continue
 				}
 				logger.Info("[%s] Связь с ПЛК успешно установлена!", line.Name)
 				isConnected = true
 				failCounter = 0
-				database.UpdateLineOnlineStatus(line.Name, true)
+				setOnline(true)
 			}
 
 			// Livebit отправляем всегда
@@ -453,7 +530,7 @@ func runLinePolling(ctx context.Context, line Line) {
 				logger.Error("[%s] Ошибка обмена данными. Сбрасываем соединение.", line.Name)
 				handler.Close()
 				isConnected = false
-				database.UpdateLineOnlineStatus(line.Name, false)
+				setOnline(false)
 			}
 		}
 	}
@@ -513,6 +590,7 @@ func pollPartData(client gos7.Client, line *Line) bool {
 			"counter":   counter,
 			"boxVolume": boxVolume,
 		})
+		line.Nats.Card(partMaterial, counter, boxVolume)
 	}
 
 	if plc.GetBitAt(partData, 2, 2) { // PartReady
@@ -522,15 +600,17 @@ func pollPartData(client gos7.Client, line *Line) bool {
 			database.SaveGoodPart(line.Name, partMaterial, counter)
 			logger.Info("[%s] собрано %s %d/%d", line.Name, partMaterial, counter, boxVolume)
 			events.SendPartEvent(line.Name, partMaterial, counter, boxVolume, true)
+			line.Nats.PartOK(partMaterial, counter, boxVolume)
 		}
 
 		if partNOk {
 			logger.Info("[%s] Деталь имеет дефект (NOK). Выделяем MKM байты...", line.Name)
-			events.SendPartEvent(line.Name, partMaterial, counter, boxVolume, true)
+			events.SendPartEvent(line.Name, partMaterial, counter, boxVolume, false)
 			mkmData := make([]byte, 4)
 			copy(mkmData, partData[26:30])
-
-			go trassir.ProcessNokVideoAsync(line.Name, line.Camera, partMaterial, counter, mkmData)
+			line.Nats.PartNOK(partMaterial, counter, boxVolume)
+			// Трассир отключим, фронтенд сам запрашивает файл по таймкодам.
+			// go trassir.ProcessNokVideoAsync(line.Name, line.Camera, partMaterial, counter, mkmData)
 		}
 
 		// Сбрасываем флаг PartReady только если НЕ режим отладки
@@ -564,40 +644,44 @@ func pollBoxData(client gos7.Client, line Line) bool {
 		}
 		labelCode := database.CloseAndProduceBox(line.Name, material, amount)
 
-		if labelCode != "" && line.PrintLabel {
-			boxInfo := label.BoxData{
-				LabelCode:      labelCode,
-				Material:       mat.MaterialCode,
-				CustomerNumber: mat.CustomerCode,
-				Destination:    mat.Destination,
-				Description:    mat.Description,
-				Amount:         int(amount),
-				Line:           line.Name,
-				Date:           time.Now(),
+		if labelCode != "" {
+			// Отправляем событие о закрытии коробки в MES
+			events.SendBoxClosedEvent(line.Name, material, labelCode, int(amount))
+			line.Nats.BoxReady(material, labelCode, int(amount))
+			if line.PrintLabel {
+				boxInfo := label.BoxData{
+					LabelCode:      labelCode,
+					Material:       mat.MaterialCode,
+					CustomerNumber: mat.CustomerCode,
+					Destination:    mat.Destination,
+					Description:    mat.Description,
+					Amount:         int(amount),
+					Line:           line.Name,
+					Date:           time.Now(),
+				}
+
+				go func(info label.BoxData) {
+					//ТУТ А5 надо заменить на параметр и добавить его в БД к статнции
+					pdfFile, err := label.GenerateLabelPdf(info, "A5")
+					if err != nil {
+						logger.Error("[%s] Ошибка генерации PDF: %v", line.Name, err)
+						return
+					} else {
+						logger.Info("[%s] Бирка сохранена: %s", line.Name, pdfFile)
+						_ = label.PrintLabelNetwork(pdfFile, line.Printer, line.Name)
+					}
+
+					// Генерируем сертификат качества (если нужно)
+					certPath, err := label.GenerateCertificatePdf(info)
+					if err != nil {
+						logger.Error("[%s] Ошибка генерации сертификата: %v", line.Name, err)
+					} else {
+						logger.Info("[%s] Сертификат сохранён: %s", line.Name, certPath)
+						_ = label.PrintLabelNetwork(certPath, line.Printer, line.Name)
+					}
+				}(boxInfo)
 			}
-
-			go func(info label.BoxData) {
-				//ТУТ А5 надо заменить на параметр и добавить его в БД к статнции
-				pdfFile, err := label.GenerateLabelPdf(info, "A5")
-				if err != nil {
-					logger.Error("[%s] Ошибка генерации PDF: %v", line.Name, err)
-					return
-				} else {
-					logger.Info("[%s] Бирка сохранена: %s", line.Name, pdfFile)
-					_ = label.PrintLabelNetwork(pdfFile, line.Printer, line.Name)
-				}
-
-				// Генерируем сертификат качества (если нужно)
-				certPath, err := label.GenerateCertificatePdf(info)
-				if err != nil {
-					logger.Error("[%s] Ошибка генерации сертификата: %v", line.Name, err)
-				} else {
-					logger.Info("[%s] Сертификат сохранён: %s", line.Name, certPath)
-					_ = label.PrintLabelNetwork(certPath, line.Printer, line.Name)
-				}
-			}(boxInfo)
 		}
-
 		// Сбрасываем флаг BoxReady только если НЕ режим отладки
 		if !line.DisablePLCWrite {
 			plc.SetFlagAt(client, line.Name, plc.Boxready)
