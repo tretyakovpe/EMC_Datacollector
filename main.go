@@ -604,10 +604,11 @@ func pollPartData(client gos7.Client, line *Line) bool {
 		}
 
 		if partNOk {
-			logger.Info("[%s] Деталь имеет дефект (NOK). Выделяем MKM байты...", line.Name)
-			events.SendPartEvent(line.Name, partMaterial, counter, boxVolume, false)
 			mkmData := make([]byte, 4)
 			copy(mkmData, partData[26:30])
+			database.SaveBadPart(line.Name, partMaterial, counter, mkmData, "")
+			logger.Info("[%s] Деталь имеет дефект (NOK). Выделяем MKM байты...", line.Name)
+			events.SendPartEvent(line.Name, partMaterial, counter, boxVolume, false)
 			line.Nats.PartNOK(partMaterial, counter, boxVolume)
 			// Трассир отключим, фронтенд сам запрашивает файл по таймкодам.
 			// go trassir.ProcessNokVideoAsync(line.Name, line.Camera, partMaterial, counter, mkmData)
